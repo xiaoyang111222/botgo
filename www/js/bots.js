@@ -39,13 +39,16 @@ export function findBot(nameOrId) {
   return bots.find(b => b.id === key) || bots.find(b => b.name === key) || null;
 }
 
+// 去掉尖括号，防止 name/description/persona 被当成 HTML 标签注入（这几个字段之后会被展示在页面上）
+function stripHtml(s) { return String(s).replace(/[<>]/g, ''); }
+
 function cleanBotInput(input, cur = {}) {
-  const name = input.name !== undefined ? String(input.name).trim().slice(0, 24) : (cur.name || '');
+  const name = input.name !== undefined ? stripHtml(input.name).trim().slice(0, 24) : (cur.name || '');
   if (!name) throw new Error('bot 名字不能为空');
   return {
     name,
-    description: input.description !== undefined ? String(input.description).trim().slice(0, 80) : (cur.description || ''),
-    persona: input.persona !== undefined ? String(input.persona).slice(0, 4000) : (cur.persona || ''),
+    description: input.description !== undefined ? stripHtml(input.description).trim().slice(0, 80) : (cur.description || ''),
+    persona: input.persona !== undefined ? stripHtml(input.persona).slice(0, 4000) : (cur.persona || ''),
     providerId: input.providerId !== undefined ? String(input.providerId) : (cur.providerId || ''),
     model: input.model !== undefined ? String(input.model).trim() : (cur.model || ''),
     enabled: input.enabled !== undefined ? Boolean(input.enabled) : (cur.enabled !== false),
