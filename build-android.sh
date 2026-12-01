@@ -16,6 +16,13 @@ cp android-overrides/res/values/ic_launcher_background.xml android/app/src/main/
 # 语音输入需要录音权限（cap 生成的清单里没有，补上；幂等）
 MANIFEST=android/app/src/main/AndroidManifest.xml
 grep -q "RECORD_AUDIO" "$MANIFEST" || sed -i 's#</manifest>#    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n</manifest>#' "$MANIFEST"
+# 关掉系统自动备份：WebView 的 localStorage（里面有 API key）不被 adb backup / 换机迁移带走（幂等）
+# 注意：Capacitor 模板自带 android:allowBackup="true"，要改值而不是新增属性（新增会重复属性报错）
+if grep -q 'android:allowBackup="true"' "$MANIFEST"; then
+  sed -i 's#android:allowBackup="true"#android:allowBackup="false"#' "$MANIFEST"
+elif ! grep -q "allowBackup" "$MANIFEST"; then
+  sed -i 's#<application#<application\n        android:allowBackup="false"#' "$MANIFEST"
+fi
 echo "sdk.dir=$HOME/android-sdk" > android/local.properties
 if [ "$FLAVOR" = "release" ]; then
   PROPS="${KEYSTORE_PROPS:-$HOME/signing/keystore.properties}"

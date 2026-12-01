@@ -8,13 +8,14 @@ import { runAgent, setOnStepSave } from './agent.js';
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.4.1';
 const UPDATE_API = 'https://api.github.com/repos/xiaoyang111222/botgo/releases/latest';
 
 let cfg = loadConfig();
 let session = null;
 let running = null; // AbortController
-setOnStepSave((s) => { if (session && s.id === session.id) saveSession(s); });
+let runningSessionId = null; // 正在跑的回合所属会话 id（运行中切走会话时，步进保存仍要落到它身上）
+setOnStepSave((s) => { if (s.id === session?.id || s.id === runningSessionId) saveSession(s); });
 
 // ---------- 通用 ----------
 function toast(text) {
@@ -84,8 +85,10 @@ function renderMessages() {
   if (!session) return;
   for (const m of session.messages) {
     if (m.role === 'user') box.appendChild(el('div', 'msg user', m.content));
+    else if (m.role === 'notice') box.appendChild(el('div', 'msg notice', m.content));
     else if (m.role === 'assistant') {
       if (m.content) { const b = el('div', 'msg assistant'); b.innerHTML = renderMarkdown(m.content); box.appendChild(b); }
+      if (m.interrupted) box.appendChild(el('div', 'msg notice', '⏹ 上面这条回复中途停下了，没有生成完。'));
       for (const tc of m.tool_calls || []) box.appendChild(chipFor(tc.name, JSON.stringify(tc.args || {}).slice(0, 160)));
     } else if (m.role === 'tool') {
       box.appendChild(chipFor('结果', '', String(m.content).slice(0, 600)));
@@ -107,15 +110,20 @@ async function send() {
     return;
   }
   if (!model) { toast('这个提供方还没选模型：去设置里给它填模型，或点「获取模型」。'); openSheet('#settingsSheet'); return; }
+  // 本轮全程绑定 runSession：运行中用户切到别的会话，本轮的保存和渲染也不串台
+  const runSession = session;
   input.value = '';
   $('#messages').appendChild(el('div', 'msg user', text));
   scrollDown();
   const ac = new AbortController();
   running = ac;
+  runningSessionId = runSession.id;
   $('#sendBtn').classList.add('hidden');
   $('#stopBtn').classList.remove('hidden');
+  const viewing = () => session && session.id === runSession.id;
   let liveBubble = null;
   const emit = (ev) => {
+    if (!viewing()) return; // 已切走：本轮只落盘，不往别人的会话视图里画
     if (ev.type === 'text') {
       if (!liveBubble) { liveBubble = el('div', 'msg assistant', ''); $('#messages').appendChild(liveBubble); }
       liveBubble.textContent += ev.delta; scrollDown();
@@ -130,16 +138,33 @@ async function send() {
       $('#messages').appendChild(el('div', 'msg notice', ev.text)); scrollDown();
     }
   };
+  let failure = null;
   try {
-    await runAgent({ cfg, provider, model, session, userText: text, emit, bot, signal: ac.signal });
+    await runAgent({ cfg, provider, model, session: runSession, userText: text, emit, bot, signal: ac.signal });
   } catch (e) {
-    $('#messages').appendChild(el('div', 'msg notice', '⚠️ ' + friendlyError(e, provider)));
+    failure = e;
+    // 报错/停止的提示写进会话存下来，不再被收尾重渲染擦掉
+    const note = ac.signal.aborted ? '⏹ 已停止本轮。' : '⚠️ ' + friendlyError(e, provider);
+    runSession.messages.push({ role: 'notice', content: note });
+    // 本轮没产出任何回复时，把输入原文还给输入框，不让用户重打
+    const lastUserIdx = runSession.messages.map(m => m.role).lastIndexOf('user');
+    const gotReply = runSession.messages.slice(lastUserIdx + 1).some(m => m.role === 'assistant');
+    if (!gotReply && !input.value) input.value = text;
   } finally {
     running = null;
+    runningSessionId = null;
     $('#sendBtn').classList.remove('hidden');
     $('#stopBtn').classList.add('hidden');
-    saveSession(session);
-    renderMessages();
+    try {
+      const u = storageUsage();
+      if (u.chars / u.quotaChars >= 0.8 && !runSession.messages.some(m => m.role === 'notice' && String(m.content).includes('本机存储已用约'))) {
+        runSession.messages.push({ role: 'notice', content: '⚠️ 本机存储已用约 ' + Math.round((u.chars / u.quotaChars) * 100) + '%，快满了：建议在设置里导出备份，再删掉不用的旧会话。' });
+      }
+      saveSession(runSession);
+    } catch (e) {
+      toast(e.code === 'STORAGE_FULL' ? e.message : '保存失败：' + e.message);
+    }
+    if (viewing()) renderMessages();
     renderSessions();
     refreshTopbar();
   }
@@ -476,20 +501,63 @@ $('#importFile').addEventListener('change', async () => {
   $('#importFile').value = '';
   if (!f) return;
   try {
-    const data = JSON.parse(await f.text());
+    let data = JSON.parse(await f.text());
+    if (data && data.kind === 'encrypted-backup') {
+      const pw = prompt('这是一份加密备份，输入导出时设的口令：');
+      if (!pw) return;
+      data = JSON.parse(await decryptBackup(data, pw));
+    }
     if (!confirm('导入会覆盖当前全部数据（配置、会话、记忆、bot、技能），确定继续？')) return;
-    const n = importAll(data);
-    alert('导入成功（' + n + ' 项数据），应用将重新加载。');
+    const r = importAll(data);
+    alert('导入成功（' + r.count + ' 项数据' + (r.skipped.length ? '；另有 ' + r.skipped.length + ' 项格式不对已跳过：' + r.skipped.join('、') : '') + '），应用将重新加载。');
     location.reload();
   } catch (e) { alert('导入失败：' + e.message); }
 });
-$('#exportBtn').addEventListener('click', () => {
-  const blob = new Blob([JSON.stringify(exportAll(), null, 2)], { type: 'application/json' });
+function downloadJson(obj, filename) {
+  const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
   const a = el('a');
   a.href = URL.createObjectURL(blob);
-  a.download = 'agent-shell-backup.json';
+  a.download = filename;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+$('#exportBtn').addEventListener('click', () => {
+  downloadJson(exportAll(), 'agent-shell-backup.json');
+  toast('已导出（不含 API key，恢复后重填 key 即可）');
+});
+// ---------- 加密备份（含 key，PBKDF2 + AES-GCM，口令只在本机用，不上传） ----------
+const b64encode = (buf) => {
+  const u8 = new Uint8Array(buf);
+  let s = '';
+  for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode(...u8.subarray(i, i + 8192));
+  return btoa(s);
+};
+const b64decode = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+async function deriveKey(pw, salt, iterations, usage) {
+  const km = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' }, km,
+    { name: 'AES-GCM', length: 256 }, false, usage);
+}
+async function decryptBackup(file, pw) {
+  const key = await deriveKey(pw, b64decode(file.salt), file.iter || 150000, ['decrypt']);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64decode(file.iv) }, key, b64decode(file.data));
+  return new TextDecoder().decode(plain);
+}
+$('#exportEncBtn').addEventListener('click', async () => {
+  const pw = prompt('给这份含 key 的备份设一个口令（忘了就恢复不了，请记好）：');
+  if (!pw) return;
+  if (prompt('再输一次口令确认：') !== pw) { alert('两次口令不一致，已取消。'); return; }
+  try {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveKey(pw, salt, 150000, ['encrypt']);
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(exportAll({ includeKeys: true }))));
+    downloadJson(
+      { app: 'agent-shell', kind: 'encrypted-backup', version: 1, kdf: 'PBKDF2-SHA-256', iter: 150000, salt: b64encode(salt), iv: b64encode(iv), data: b64encode(ct) },
+      'agent-shell-backup-encrypted.json');
+    toast('加密备份已导出，口令别忘了');
+  } catch (e) { alert('加密导出失败：' + e.message); }
 });
 
 // ---------- 检查更新（查 GitHub Releases） ----------
@@ -649,18 +717,28 @@ $('#sfCancel').addEventListener('click', () => { editingSkillDir = null; $('#ski
 
 // ---------- 初始化 ----------
 (function init() {
-  const presetSel = $('#pfPreset');
-  PRESETS.forEach((p, i) => { const o = el('option', '', p.name); o.value = i; presetSel.appendChild(o); });
-  presetSel.dispatchEvent(new Event('change'));
-  listBots(); listSkills(); // 首次播种
-  session = ensureSession();
-  renderProviders();
-  renderGlobalDefaults();
-  renderBots();
-  renderSkills();
-  renderSessions();
-  renderMessages();
-  refreshTopbar();
-  $('#updateMsg').textContent = '当前版本 v' + APP_VERSION;
-  checkUpdate(false);
+  try {
+    const presetSel = $('#pfPreset');
+    PRESETS.forEach((p, i) => { const o = el('option', '', p.name); o.value = i; presetSel.appendChild(o); });
+    presetSel.dispatchEvent(new Event('change'));
+    listBots(); listSkills(); // 首次播种
+    session = ensureSession();
+    renderProviders();
+    renderGlobalDefaults();
+    renderBots();
+    renderSkills();
+    renderSessions();
+    renderMessages();
+    refreshTopbar();
+    $('#updateMsg').textContent = '当前版本 v' + APP_VERSION;
+    checkUpdate(false);
+  } catch (e) {
+    console.error(e);
+    if (confirm('应用数据似乎损坏，启动失败。点「确定」清空本机数据并重新开始（会话、记忆、配置都会丢失）；点「取消」保留数据，稍后再试。')) {
+      const keys = [];
+      for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith('ags1.')) keys.push(k); }
+      for (const k of keys) localStorage.removeItem(k);
+      location.reload();
+    }
+  }
 })();

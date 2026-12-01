@@ -130,51 +130,68 @@ export async function runAgent(params) {
 async function runAgentInner({ cfg, provider, model, session, userText, emit, bot, depth = 0 }, signal) {
   const checkAbort = () => { if (signal.aborted) throw signal.reason; };
   bot = bot || getBot(DEFAULT_BOT_ID);
-  const history = session.messages.map(m => ({ ...m }));
+  // notice 是只给用户看的提示（报错、步数用尽等），不进模型上下文
+  const history = session.messages.filter(m => m.role !== 'notice').map(m => ({ ...m }));
   history.push({ role: 'user', content: userText });
+  // 用户消息先落盘：本轮就算立刻失败，这条消息也不丢
+  session.messages = history;
+  if (onStepSave) onStepSave(session);
   const schemas = [...toolSchemas(), ...(depth === 0 ? [DELEGATE_SCHEMA] : [])];
   const matched = matchSkills(userText);
   const skillMsg = matched.length
     ? { role: 'system', content: matched.map(s => '以下是技能「' + s.name + '」的说明，请严格按其执行本轮任务：\n\n' + s.body).join('\n\n') }
     : null;
 
-  for (let step = 0; step < (cfg.maxSteps || 12); step++) {
-    checkAbort();
-    const messages = [{ role: 'system', content: systemPrompt(bot, depth) }, ...(skillMsg ? [skillMsg] : []), ...trimHistory(history)];
-    const result = await chatStream(provider, model, messages, schemas, (delta) => { emit({ type: 'text', delta }); }, signal);
-    checkAbort();
-
-    const assistantMsg = { role: 'assistant', content: result.content || '' };
-    if (result.tool_calls?.length) assistantMsg.tool_calls = result.tool_calls;
-    history.push(assistantMsg);
-    emit({ type: 'usage', usage: result.usage || null });
-
-    if (!result.tool_calls?.length) {
-      session.messages = history;
-      return { done: true };
-    }
-
-    for (const call of result.tool_calls) {
+  let partial = '';
+  const emitText = (delta) => { partial += delta; emit({ type: 'text', delta }); };
+  try {
+    for (let step = 0; step < (cfg.maxSteps || 12); step++) {
       checkAbort();
-      const tool = toolByName(call.name);
-      const isDelegate = call.name === DELEGATE_SCHEMA.name && depth === 0;
-      emit({ type: 'tool_call', id: call.id, name: call.name, args: call.args });
-      let output;
-      if (isDelegate) {
-        try { output = await runDelegate({ cfg, callerBot: bot, args: call.args || {}, emit }); }
-        catch (e) { output = '派活失败：' + e.message; }
-      } else if (!tool) {
-        output = '未知工具：' + call.name;
-      } else {
-        try { output = await tool.run(call.args || {}, { botId: bot.id }); }
-        catch (e) { output = '工具执行出错：' + e.message; }
+      const messages = [{ role: 'system', content: systemPrompt(bot, depth) }, ...(skillMsg ? [skillMsg] : []), ...trimHistory(history)];
+      partial = '';
+      const result = await chatStream(provider, model, messages, schemas, emitText, signal);
+      checkAbort();
+
+      const assistantMsg = { role: 'assistant', content: result.content || '' };
+      if (result.tool_calls?.length) assistantMsg.tool_calls = result.tool_calls;
+      history.push(assistantMsg);
+      partial = '';
+      emit({ type: 'usage', usage: result.usage || null });
+
+      if (!result.tool_calls?.length) {
+        session.messages = history;
+        return { done: true };
       }
-      emit({ type: 'tool_result', id: call.id, name: call.name, output: String(output).slice(0, 2000) });
-      history.push({ role: 'tool', tool_call_id: call.id, content: String(output) });
+
+      for (const call of result.tool_calls) {
+        checkAbort();
+        const tool = toolByName(call.name);
+        const isDelegate = call.name === DELEGATE_SCHEMA.name && depth === 0;
+        emit({ type: 'tool_call', id: call.id, name: call.name, args: call.args });
+        let output;
+        if (isDelegate) {
+          try { output = await runDelegate({ cfg, callerBot: bot, args: call.args || {}, emit }); }
+          catch (e) { output = '派活失败：' + e.message; }
+        } else if (!tool) {
+          output = '未知工具：' + call.name;
+        } else {
+          try { output = await tool.run(call.args || {}, { botId: bot.id }); }
+          catch (e) { output = '工具执行出错：' + e.message; }
+        }
+        emit({ type: 'tool_result', id: call.id, name: call.name, output: String(output).slice(0, 2000) });
+        history.push({ role: 'tool', tool_call_id: call.id, content: String(output) });
+      }
+      session.messages = history;
+      if (onStepSave) onStepSave(session);
     }
+  } catch (e) {
+    // 中止/出错收尾：已流出的半截回复标 interrupted 存下，整轮进度不丢
+    if (partial.trim()) history.push({ role: 'assistant', content: partial, interrupted: true });
     session.messages = history;
     if (onStepSave) onStepSave(session);
+    throw e;
   }
+  history.push({ role: 'notice', content: '已达到最大步数 ' + (cfg.maxSteps || 12) + '，先停下。' });
   session.messages = history;
   emit({ type: 'notice', text: '已达到最大步数 ' + (cfg.maxSteps || 12) + '，先停下。' });
   return { done: true };
